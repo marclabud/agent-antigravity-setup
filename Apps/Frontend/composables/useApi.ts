@@ -8,7 +8,7 @@ export const useApi = () => {
   const apiFetch = $fetch.create({ baseURL })
 
   const getIngredients = () => {
-    return useFetch<Ingredient[]>('/ingredients', { baseURL })
+    return useFetch<Ingredient[]>('/ingredients', { baseURL, server: false })
   }
 
   const addIngredient = (ingredient: IngredientCreate) => {

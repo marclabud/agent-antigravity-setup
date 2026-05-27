@@ -1,127 +1,200 @@
+from abc import ABC, abstractmethod
 import sqlite3
-import uuid
 import os
-from datetime import datetime, timezone
+from contextlib import contextmanager
 from typing import List, Optional
+
 from models import Ingredient, IngredientCreate
 
-DB_NAME = os.getenv("SQLITE_DB_PATH", "food_waste.db")
+class DatabaseProvider(ABC):
+    @abstractmethod
+    def init_db(self) -> None:
+        """Initialize the database schema/settings if needed."""
+        pass
 
-def get_connection():
-    conn = sqlite3.connect(DB_NAME)
-    conn.row_factory = sqlite3.Row
-    return conn
+    @abstractmethod
+    def create_ingredient(self, ingredient: Ingredient) -> Ingredient:
+        """Insert or set an ingredient in the database."""
+        pass
 
-def init_db():
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS ingredients (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            quantity REAL NOT NULL,
-            unit TEXT NOT NULL,
-            expiresAt TEXT NOT NULL,
-            createdAt TEXT NOT NULL
+    @abstractmethod
+    def get_ingredients(self) -> List[Ingredient]:
+        """Fetch all ingredients sorted by expiresAt ascending."""
+        pass
+
+    @abstractmethod
+    def get_ingredients_by_ids(self, ingredient_ids: List[str]) -> List[Ingredient]:
+        """Fetch ingredients matching the list of IDs."""
+        pass
+
+    @abstractmethod
+    def delete_ingredient(self, ingredient_id: str) -> bool:
+        """Delete an ingredient. Returns True if deleted, False if not found."""
+        pass
+
+    @abstractmethod
+    def update_ingredient(self, ingredient_id: str, ingredient_in: IngredientCreate, created_at: str) -> Ingredient:
+        """Update an existing ingredient."""
+        pass
+
+
+class SQLiteProvider(DatabaseProvider):
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+
+    @contextmanager
+    def _get_db(self):
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def init_db(self) -> None:
+        with self._get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ingredients (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    quantity REAL NOT NULL,
+                    unit TEXT NOT NULL,
+                    expiresAt TEXT NOT NULL,
+                    createdAt TEXT NOT NULL
+                )
+            ''')
+            conn.commit()
+
+    def create_ingredient(self, ingredient: Ingredient) -> Ingredient:
+        with self._get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                '''
+                INSERT INTO ingredients (id, name, quantity, unit, expiresAt, createdAt)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ''',
+                (ingredient.id, ingredient.name, ingredient.quantity, ingredient.unit, ingredient.expiresAt, ingredient.createdAt)
+            )
+            conn.commit()
+        return ingredient
+
+    def get_ingredients(self) -> List[Ingredient]:
+        with self._get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute('SELECT * FROM ingredients ORDER BY expiresAt ASC')
+            rows = cursor.fetchall()
+        return [Ingredient(**dict(row)) for row in rows]
+
+    def get_ingredients_by_ids(self, ingredient_ids: List[str]) -> List[Ingredient]:
+        if not ingredient_ids:
+            return []
+        with self._get_db() as conn:
+            cursor = conn.cursor()
+            placeholders = ','.join('?' for _ in ingredient_ids)
+            query = f'SELECT * FROM ingredients WHERE id IN ({placeholders})'
+            cursor.execute(query, ingredient_ids)
+            rows = cursor.fetchall()
+        return [Ingredient(**dict(row)) for row in rows]
+
+    def delete_ingredient(self, ingredient_id: str) -> bool:
+        with self._get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute('DELETE FROM ingredients WHERE id = ?', (ingredient_id,))
+            rowcount = cursor.rowcount
+            conn.commit()
+        return rowcount > 0
+
+    def update_ingredient(self, ingredient_id: str, ingredient_in: IngredientCreate, created_at: str) -> Ingredient:
+        ingredient = Ingredient(
+            id=ingredient_id,
+            createdAt=created_at,
+            **ingredient_in.model_dump()
         )
-    """)
-    conn.commit()
-    conn.close()
+        with self._get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                '''
+                UPDATE ingredients 
+                SET name = ?, quantity = ?, unit = ?, expiresAt = ?
+                WHERE id = ?
+                ''',
+                (ingredient.name, ingredient.quantity, ingredient.unit, ingredient.expiresAt, ingredient_id)
+            )
+            conn.commit()
+        return ingredient
 
-def _row_to_ingredient(row: sqlite3.Row) -> Ingredient:
-    return Ingredient(
-        id=row["id"],
-        name=row["name"],
-        quantity=row["quantity"],
-        unit=row["unit"],
-        expiresAt=row["expiresAt"],
-        createdAt=row["createdAt"]
-    )
 
-def get_all_ingredients() -> List[Ingredient]:
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM ingredients")
-    rows = cursor.fetchall()
-    conn.close()
-    return [_row_to_ingredient(row) for row in rows]
+class FirestoreProvider(DatabaseProvider):
+    def __init__(self):
+        try:
+            from google.cloud import firestore
+            self.db = firestore.Client()
+            self.collection_name = "ingredients"
+        except Exception as e:
+            raise RuntimeError(
+                f"Failed to initialize Firestore Client. "
+                f"Ensure google-cloud-firestore package is installed and "
+                f"GOOGLE_APPLICATION_CREDENTIALS or active GCP project context is configured. "
+                f"Error: {str(e)}"
+            )
 
-def get_ingredients_by_ids(ingredient_ids: List[str]) -> List[Ingredient]:
-    if not ingredient_ids:
-        return []
-    
-    conn = get_connection()
-    cursor = conn.cursor()
-    placeholders = ",".join(["?"] * len(ingredient_ids))
-    cursor.execute(f"SELECT * FROM ingredients WHERE id IN ({placeholders})", ingredient_ids)
-    rows = cursor.fetchall()
-    conn.close()
-    return [_row_to_ingredient(row) for row in rows]
+    def init_db(self) -> None:
+        # Cloud Firestore is schema-less and automatically handles collection creation.
+        pass
 
-def add_ingredient(ingredient_create: IngredientCreate) -> Ingredient:
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    new_id = str(uuid.uuid4())
-    created_at = datetime.now(timezone.utc).isoformat()
-    
-    cursor.execute("""
-        INSERT INTO ingredients (id, name, quantity, unit, expiresAt, createdAt)
-        VALUES (?, ?, ?, ?, ?, ?)
-    """, (new_id, ingredient_create.name, ingredient_create.quantity, ingredient_create.unit, ingredient_create.expiresAt, created_at))
-    
-    conn.commit()
-    conn.close()
-    
-    return Ingredient(
-        id=new_id,
-        name=ingredient_create.name,
-        quantity=ingredient_create.quantity,
-        unit=ingredient_create.unit,
-        expiresAt=ingredient_create.expiresAt,
-        createdAt=created_at
-    )
+    def create_ingredient(self, ingredient: Ingredient) -> Ingredient:
+        doc_ref = self.db.collection(self.collection_name).document(ingredient.id)
+        doc_ref.set(ingredient.model_dump())
+        return ingredient
 
-def update_ingredient(ingredient_id: str, ingredient_create: IngredientCreate) -> Optional[Ingredient]:
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    # Check if exists to preserve createdAt
-    cursor.execute("SELECT createdAt FROM ingredients WHERE id = ?", (ingredient_id,))
-    row = cursor.fetchone()
-    
-    if not row:
-        conn.close()
-        return None
+    def get_ingredients(self) -> List[Ingredient]:
+        docs = self.db.collection(self.collection_name).order_by("expiresAt").stream()
+        return [Ingredient(**doc.to_dict()) for doc in docs]
+
+    def get_ingredients_by_ids(self, ingredient_ids: List[str]) -> List[Ingredient]:
+        if not ingredient_ids:
+            return []
         
-    created_at = row["createdAt"]
-    
-    cursor.execute("""
-        UPDATE ingredients
-        SET name = ?, quantity = ?, unit = ?, expiresAt = ?
-        WHERE id = ?
-    """, (ingredient_create.name, ingredient_create.quantity, ingredient_create.unit, ingredient_create.expiresAt, ingredient_id))
-    
-    conn.commit()
-    conn.close()
-    
-    return Ingredient(
-        id=ingredient_id,
-        name=ingredient_create.name,
-        quantity=ingredient_create.quantity,
-        unit=ingredient_create.unit,
-        expiresAt=ingredient_create.expiresAt,
-        createdAt=created_at
-    )
+        results = []
+        # Firestore has a 30-item limit for 'in' queries. Chunk list just in case.
+        for i in range(0, len(ingredient_ids), 30):
+            chunk = ingredient_ids[i:i+30]
+            docs = self.db.collection(self.collection_name).where("id", "in", chunk).stream()
+            results.extend([Ingredient(**doc.to_dict()) for doc in docs])
+        
+        return results
 
-def delete_ingredient(ingredient_id: str) -> bool:
-    conn = get_connection()
-    cursor = conn.cursor()
-    
-    cursor.execute("DELETE FROM ingredients WHERE id = ?", (ingredient_id,))
-    deleted = cursor.rowcount > 0
-    
-    conn.commit()
-    conn.close()
-    
-    return deleted
+    def delete_ingredient(self, ingredient_id: str) -> bool:
+        doc_ref = self.db.collection(self.collection_name).document(ingredient_id)
+        # Check existence first to return success/not-found correctly
+        doc = doc_ref.get()
+        if not doc.exists:
+            return False
+        doc_ref.delete()
+        return True
+
+    def update_ingredient(self, ingredient_id: str, ingredient_in: IngredientCreate, created_at: str) -> Ingredient:
+        ingredient = Ingredient(
+            id=ingredient_id,
+            createdAt=created_at,
+            **ingredient_in.model_dump()
+        )
+        doc_ref = self.db.collection(self.collection_name).document(ingredient_id)
+        doc_ref.set(ingredient.model_dump())
+        return ingredient
+
+
+# Factory function to get configured database provider
+_provider_instance: Optional[DatabaseProvider] = None
+
+def get_db_provider() -> DatabaseProvider:
+    global _provider_instance
+    if _provider_instance is None:
+        provider_name = os.getenv("DB_PROVIDER", "sqlite").lower()
+        if provider_name == "firestore":
+            _provider_instance = FirestoreProvider()
+        else:
+            db_path = os.getenv("DB_PATH", "food_waste.db")
+            _provider_instance = SQLiteProvider(db_path)
+    return _provider_instance

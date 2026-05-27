@@ -1,16 +1,19 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Path
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 import os
+from typing import List
+from datetime import datetime
 
 load_dotenv()
 
-from agent_service import run_mock_agent
-from models import ExampleAIResponse
+from agent_service import run_cook_agent
+from models import Ingredient, IngredientCreate, RecipeResponse, GenerateRecipeRequest
+import database
 
 app = FastAPI(
-    title="agent-nuxt4-tw4-blueprint API",
-    description="A starter backend skeleton featuring FastAPI and Google ADK 2.0.",
+    title="NoFoodWaste Backend",
+    description="FastAPI Backend for NoFoodWaste with Google ADK 2.0.",
     version="1.0.0",
 )
 
@@ -23,10 +26,15 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.on_event("startup")
+def on_startup():
+    print("Initializing Database...")
+    database.init_db()
+
 @app.get("/")
 async def root():
     return {
-        "message": "Welcome to the agent-nuxt4-tw4-blueprint FastAPI Backend!",
+        "message": "Welcome to the NoFoodWaste FastAPI Backend!",
         "docs_url": "/docs"
     }
 
@@ -36,14 +44,65 @@ async def health():
         "status": "healthy"
     }
 
-@app.post("/agent/run", response_model=ExampleAIResponse)
-async def run_agent_endpoint(input_data: dict):
+# --- Ingredients CRUD ---
+
+@app.get("/ingredients", response_model=List[Ingredient])
+async def get_ingredients():
+    return database.get_all_ingredients()
+
+@app.post("/ingredients", response_model=Ingredient)
+async def create_ingredient(ingredient: IngredientCreate):
+    return database.add_ingredient(ingredient)
+
+@app.put("/ingredients/{id}", response_model=Ingredient)
+async def update_ingredient(id: str = Path(...), ingredient: IngredientCreate = None):
+    updated = database.update_ingredient(id, ingredient)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Ingredient not found")
+    return updated
+
+@app.delete("/ingredients/{id}")
+async def delete_ingredient(id: str = Path(...)):
+    deleted = database.delete_ingredient(id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Ingredient not found")
+    return {"message": "Ingredient deleted"}
+
+
+# --- Recipes Inference ---
+
+@app.post("/recipes/generate", response_model=RecipeResponse)
+async def generate_recipes(request: GenerateRecipeRequest):
     """
-    Triggers agent inference for generic input data.
+    Triggers the cook_agent to generate recipes.
+    Filters out expired ingredients before sending to the LLM.
     """
     try:
-        response = await run_mock_agent(input_data)
+        ingredients = database.get_ingredients_by_ids(request.ingredient_ids)
+        
+        # 1. MHD-Inferenzfilter: Filter out expired ingredients
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        valid_ingredients = [ing for ing in ingredients if ing.expiresAt >= today_str]
+        
+        # 2. Strip metadata (id, createdAt) before passing to LLM
+        clean_ingredients_data = [
+            {
+                "name": ing.name,
+                "quantity": ing.quantity,
+                "unit": ing.unit,
+                "expiresAt": ing.expiresAt
+            }
+            for ing in valid_ingredients
+        ]
+        
+        # If all ingredients were expired or none were found
+        if not clean_ingredients_data:
+            return RecipeResponse(recipes=[])
+
+        # 3. Call the cook_agent
+        response = await run_cook_agent(clean_ingredients_data)
         return response
+        
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Agent Inference Error: {str(e)}")
 

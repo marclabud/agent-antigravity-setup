@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pydantic import ValidationError
 
 # Internal Imports
-from models import ExampleAIResponse
+from models import RecipeResponse
 from llm_service import llm_provider
 
 # =====================================================================
@@ -63,18 +63,46 @@ if not HAS_GOOGLE_ADK:
                     return self._is_final
 
             mock_json_response = """{
-                "summary": "Analysedaten erfolgreich verarbeitet.",
-                "insights": [
-                    "Das System läuft stabil im lokalen Mock-Modus.",
-                    "Verbindung zum AI-Modell ist optimal konfiguriert.",
-                    "Die Response-Struktur entspricht dem ExampleAIResponse Schema."
-                ],
-                "confidence_score": 0.95
+                "recipes": [
+                    {
+                        "title": "Restepfanne Deluxe",
+                        "matchScore": 0.95,
+                        "foodWastePriorityReason": "Verbraucht ablaufendes Gemüse optimal.",
+                        "estimatedTimeMinutes": 20,
+                        "usedIngredients": ["Zwiebeln", "Paprika"],
+                        "missingRequiredIngredients": ["Reis"],
+                        "optionalIngredients": ["Sojasauce"],
+                        "steps": ["Gemüse schneiden.", "Anbraten.", "Mit Reis servieren."],
+                        "explanation": "Eine einfache und schnelle Restepfanne."
+                    },
+                    {
+                        "title": "Gemüsesuppe",
+                        "matchScore": 0.85,
+                        "foodWastePriorityReason": "Perfekt für Gemüsereste.",
+                        "estimatedTimeMinutes": 30,
+                        "usedIngredients": ["Zwiebeln", "Möhren"],
+                        "missingRequiredIngredients": ["Brühe"],
+                        "optionalIngredients": ["Kräuter"],
+                        "steps": ["Gemüse würfeln.", "In Brühe kochen.", "Pürieren."],
+                        "explanation": "Eine wärmende Suppe, die Reste verwertet."
+                    },
+                    {
+                        "title": "Ofengemüse",
+                        "matchScore": 0.90,
+                        "foodWastePriorityReason": "Sehr einfache Verwertung von allem Gemüse.",
+                        "estimatedTimeMinutes": 45,
+                        "usedIngredients": ["Paprika", "Zwiebeln"],
+                        "missingRequiredIngredients": ["Kartoffeln", "Olivenöl"],
+                        "optionalIngredients": ["Rosmarin"],
+                        "steps": ["Alles schneiden.", "Mit Öl marinieren.", "Backen."],
+                        "explanation": "Ofengemüse geht immer und rettet alles."
+                    }
+                ]
             }"""
             
             return [
                 MockEvent("system", "Inferenz gestartet..."),
-                MockEvent("mock_agent", mock_json_response, is_final=True)
+                MockEvent("cook_agent", mock_json_response, is_final=True)
             ]
 
 # =====================================================================
@@ -93,16 +121,16 @@ model_name = llm_provider.get_model(CHOSEN_LLM)
 # =====================================================================
 
 def load_system_prompt() -> str:
-    """Loads the system markdown instructions for the mock agent."""
-    prompt_path = os.path.join(os.path.dirname(__file__), "prompts", "system_mock_agent.md")
+    """Loads the system markdown instructions for the cook agent."""
+    prompt_path = os.path.join(os.path.dirname(__file__), "prompts", "system_recipe_assistant.md")
     try:
         with open(prompt_path, "r", encoding="utf-8") as file:
             return file.read()
     except FileNotFoundError:
         # Fallback to keep setup and dev environments running gracefully
         return (
-            "Du bist ein strukturierter KI-Assistent. Analysiere die Eingabedaten "
-            "und extrahiere Zusammenfassungen und Key Insights."
+            "Du bist ein intelligenter Küchenhelfer. Generiere 3 Rezeptvorschläge "
+            "basierend auf den gegebenen Zutaten."
         )
 
 def log_agent_run_to_audit_file(input_data: dict, output_data: dict, duration: float, success: bool, error_msg: str = None):
@@ -127,41 +155,41 @@ def log_agent_run_to_audit_file(input_data: dict, output_data: dict, duration: f
         except Exception as e:
             print(f"⚠️ [Audit Log] Failed to write to Firestore: {e}. Falling back to local file.")
             
-    log_path = os.path.join(os.path.dirname(__file__), "mock_agent_audit.jsonl")
+    log_path = os.path.join(os.path.dirname(__file__), "agent_audit.jsonl")
     try:
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(audit_log, ensure_ascii=False) + "\n")
         print(f"💾 [Audit Log] Successfully written to local file '{log_path}'.")
     except Exception as e:
-        print(f"❌ [Audit Log] Failed to write to mock_agent_audit.jsonl: {e}")
+        print(f"❌ [Audit Log] Failed to write to agent_audit.jsonl: {e}")
 
 # =====================================================================
 # 2. GLOBAL ADK 2.0 DEFINITIONS (Crucial for the ADK Web UI)
 # =====================================================================
 
-mock_agent = Agent(
-    name="mock_agent",
+cook_agent = Agent(
+    name="cook_agent",
     model=model_name,
     instruction=load_system_prompt(),
-    output_schema=ExampleAIResponse,
-    output_key="example_response"
+    output_schema=RecipeResponse,
+    output_key="recipe_response"
 )
 
 app = App(
-    name="MockAgentApp",
-    root_agent=mock_agent
+    name="CookAgentApp",
+    root_agent=cook_agent
 )
 
 # =====================================================================
 # 3. RUNTIME PIPELINE (For API endpoints / local calls)
 # =====================================================================
 
-async def run_mock_agent(input_data: dict) -> ExampleAIResponse:
+async def run_cook_agent(ingredients_data: list[dict]) -> RecipeResponse:
     """
-    Executes the mock_agent pipeline with up to 3 self-correction iterations 
+    Executes the cook_agent pipeline with up to 3 self-correction iterations 
     if Pydantic JSON schema compliance fails.
     """
-    prompt_user = json.dumps({"input_data": input_data}, ensure_ascii=False)
+    prompt_user = json.dumps({"available_ingredients": ingredients_data}, ensure_ascii=False)
     
     print("\n--- DEBUG: USER PROMPT ---")
     print(prompt_user)
@@ -178,7 +206,7 @@ async def run_mock_agent(input_data: dict) -> ExampleAIResponse:
                 print(f"\n📢 [ADK 2.0] Durchlauf {current_attempt + 1} gestartet...")
                 events = await runner.run_debug(current_prompt)
                 
-                print(f"📢 [ADK 2.0] Mock-Agent beendet - {len(events)} Events empfangen:")
+                print(f"📢 [ADK 2.0] Cook-Agent beendet - {len(events)} Events empfangen:")
                 for idx, event in enumerate(events):
                     author = getattr(event, "author", "system/unknown")
                     is_final = event.is_final_response()
@@ -208,17 +236,18 @@ async def run_mock_agent(input_data: dict) -> ExampleAIResponse:
                             break
                 
                 if not final_text:
-                    raise ValueError("No response received from Mock Agent.")
+                    raise ValueError("No response received from Cook Agent.")
                 
-                agent_response = ExampleAIResponse.model_validate_json(final_text)
+                agent_response = RecipeResponse.model_validate_json(final_text)
                 
-                # Normalize confidence score
-                if agent_response.confidence_score > 1.0:
-                    agent_response.confidence_score = agent_response.confidence_score / 100.0
-                agent_response.confidence_score = min(max(agent_response.confidence_score, 0.0), 1.0)
+                # Normalize Match-Score
+                for recipe in agent_response.recipes:
+                    if recipe.matchScore > 1.0:
+                        recipe.matchScore = recipe.matchScore / 100.0
+                    recipe.matchScore = min(max(recipe.matchScore, 0.0), 1.0)
                 
                 duration = time.perf_counter() - start_time
-                log_agent_run_to_audit_file(input_data, agent_response.model_dump(), duration, True)
+                log_agent_run_to_audit_file({"available_ingredients": ingredients_data}, agent_response.model_dump(), duration, True)
                 
                 print(f"✅ [ADK 2.0] Erfolgreiche Generierung und Validierung im Durchlauf {current_attempt + 1}!")
                 return agent_response
@@ -230,7 +259,7 @@ async def run_mock_agent(input_data: dict) -> ExampleAIResponse:
                 
                 if current_attempt > max_retries:
                     log_agent_run_to_audit_file(
-                        input_data, None, duration, False, 
+                        {"available_ingredients": ingredients_data}, None, duration, False, 
                         f"Fehlgeschlagen nach {current_attempt} Versuchen. Letzter Fehler: {str(error)}"
                     )
                     raise Exception(f"Failed to validate agent response after maximum attempts: {str(error)}")
@@ -239,5 +268,5 @@ async def run_mock_agent(input_data: dict) -> ExampleAIResponse:
                     f"Deine vorherige Antwort hat die Pydantic-Validierung nicht bestanden.\n\n"
                     f"❌ VALIDIERUNGSFEHLER:\n{str(error)}\n\n"
                     f"Bitte analysiere den Fehler, korrigiere deine Generierung und antworte erneut strictly "
-                    f"im geforderten JSON-Format (ExampleAIResponse Schema)."
+                    f"im geforderten JSON-Format (RecipeResponse Schema)."
                 )
